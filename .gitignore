@@ -1,0 +1,22 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+env/
+
+# 登录态/敏感文件
+cookie.json
+*.cookie.json
+
+# 构建产物
+build/
+dist/
+*.spec
+
+# IDE
+.idea/
+.vscode/
+*.swp
+.DS_Store

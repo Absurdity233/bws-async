@@ -1,11 +1,13 @@
 """抢票核心。
 
-每个 ReserveTask 派出 N 个协程在 T-0 同时并发 POST,任一成功即取消其余;
-风控 -412/-509 指数退避(per task);-101 触发全局停止 Event。
+每个 ReserveTask 由一个 supervisor 维护 N 个 in-flight POST 请求,
+任一成功即取消其余;风控 -412/-509 指数退避(per task);
+-101 触发全局停止 Event。
 """
 from __future__ import annotations
 
 import asyncio
+import time as _time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -15,7 +17,6 @@ from rich.console import Console
 from .api import ReserveClient
 from .config import Config
 from .errors import (
-    APIError,
     HTTP_RETRY,
     JSON_RETRY,
     NETWORK_RETRY,
@@ -173,6 +174,15 @@ def effective_start_time(item: Dict[str, Any], is_vip_ticket: bool) -> int:
 
 # ---------- 抢票执行 ----------
 
+@dataclass
+class AttemptResult:
+    """单次 POST 的处置结果(供 supervisor 调度用)。"""
+    outcome: Outcome
+    code: int
+    message: str
+    data: Optional[Dict[str, Any]]
+
+
 class ReserveRunner:
     """编排所有 ReserveTask 的并发抢票。"""
 
@@ -194,8 +204,48 @@ class ReserveRunner:
         self.stop_event = asyncio.Event()  # 全局停止(-101 等触发)
 
     async def run(self, tasks: Sequence[ReserveTask]) -> List[TaskResult]:
+        # 集中预热:T-warmup_seconds 起做一次,所有 task 共享同一份连接池
+        warmup_task = None
+        if self.config.warmup_seconds > 0 and self.config.warmup_pings > 0 and tasks:
+            earliest = min(t.start_time for t in tasks)
+            warmup_task = asyncio.create_task(
+                self._warmup_at(earliest - self.config.warmup_seconds),
+                name="warmup",
+            )
+
         runners = [self._run_task(t) for t in tasks]
-        return await asyncio.gather(*runners, return_exceptions=False)
+        results = await asyncio.gather(*runners, return_exceptions=False)
+        if warmup_task is not None:
+            warmup_task.cancel()
+            try:
+                await warmup_task
+            except (asyncio.CancelledError, Exception):
+                pass
+        return results
+
+    async def _warmup_at(self, target_ts: float) -> None:
+        """T-warmup 时刻发 N 次 nav 请求,把 DNS/TLS/HTTP2 连接建好。"""
+        # 等到 warmup 时刻(不需要 busy-wait 精度)
+        while True:
+            remaining = target_ts - self.time_sync.now()
+            if remaining <= 0:
+                break
+            await asyncio.sleep(min(max(remaining, 0.05), 5.0))
+
+        pings = self.config.warmup_pings
+        t0 = _time.perf_counter()
+        try:
+            results = await asyncio.gather(
+                *(self.api.get_nav() for _ in range(pings)),
+                return_exceptions=True,
+            )
+            ok = sum(1 for r in results if not isinstance(r, Exception))
+            elapsed = (_time.perf_counter() - t0) * 1000
+            self.console.print(
+                f"[green][预热][/green] {ok}/{pings} 次 nav 成功,耗时 {elapsed:.0f}ms,连接池就绪"
+            )
+        except Exception as exc:
+            self.console.print(f"[yellow][预热] 失败: {exc}[/yellow]")
 
     async def _run_task(self, task: ReserveTask) -> TaskResult:
         self.console.print(
@@ -211,127 +261,175 @@ class ReserveRunner:
 
     async def _wait_with_logs(self, task: ReserveTask) -> None:
         """等待开抢,定期打印剩余时间。最后 1 秒交给 wait_until 的 busy-wait。"""
-        import time
         next_print = 0.0
         while not self.stop_event.is_set():
-            now = self.time_sync.now()
-            remaining = task.start_time - now
+            remaining = task.start_time - self.time_sync.now()
             if remaining <= 1.0:
                 break
-            if time.monotonic() >= next_print:
+            if _time.monotonic() >= next_print:
                 self.console.print(
                     f"[提示] ID:{task.reserve_id} 距离开抢 {remaining:.1f}s "
-                    f"NTP偏移={self.time_sync.offset:+.3f}s"
+                    f"NTP偏移={self.time_sync.offset:+.3f}s "
+                    f"busy_wait阈值={self.time_sync.calibrator.threshold()*1000:.1f}ms"
                 )
-                next_print = time.monotonic() + 30
+                next_print = _time.monotonic() + 30
             await asyncio.sleep(min(0.5, max(0.05, remaining / 20)))
         await wait_until(float(task.start_time), self.time_sync)
 
+    async def _attempt_once(self, task: ReserveTask) -> AttemptResult:
+        """发一次 POST,转成 AttemptResult。"""
+        try:
+            resp = await self.api.post_reserve(
+                task.reserve_id,
+                task.ticket_no,
+                self.csrf,
+                timeout=self.config.per_request_timeout,
+            )
+        except httpx.TimeoutException:
+            return AttemptResult(
+                classify(NETWORK_RETRY),
+                NETWORK_RETRY,
+                f"超时 (>{self.config.per_request_timeout}s)",
+                None,
+            )
+        except httpx.HTTPError as exc:
+            return AttemptResult(
+                classify(NETWORK_RETRY),
+                NETWORK_RETRY,
+                f"网络异常: {exc}",
+                None,
+            )
+        return self._classify_response(resp)
+
     async def _race(self, task: ReserveTask) -> TaskResult:
-        """T-0 时同 task 派 N 个协程并发提交,任一成功即结束。"""
+        """T-0 后用单 supervisor 维护 N 个 in-flight POST,任一成功即结束。"""
         n = max(1, self.config.concurrency_per_task)
-        success_event = asyncio.Event()
-        winner: Dict[str, Any] = {}
+        winner: Optional[AttemptResult] = None
         risk_backoff = self.config.risk_backoff_initial
+        in_flight: set[asyncio.Task[AttemptResult]] = set()
+        stop_waiter = asyncio.create_task(self.stop_event.wait(), name="stop-waiter")
 
-        async def worker(worker_id: int) -> None:
-            nonlocal risk_backoff
-            while not success_event.is_set() and not self.stop_event.is_set():
-                try:
-                    resp = await self.api.post_reserve(task.reserve_id, task.ticket_no, self.csrf)
-                except httpx.HTTPError as exc:
-                    self.console.print(f"[yellow][{task.reserve_id}/w{worker_id}][/yellow] 网络异常: {exc}")
-                    await asyncio.sleep(self.config.retry_interval)
-                    continue
+        def fill() -> None:
+            while len(in_flight) < n and not self.stop_event.is_set():
+                t = asyncio.create_task(
+                    self._attempt_once(task),
+                    name=f"reserve-{task.reserve_id}-attempt",
+                )
+                in_flight.add(t)
 
-                outcome, code, msg, data = self._classify_response(resp)
+        async def drain() -> None:
+            for t in in_flight:
+                t.cancel()
+            if in_flight:
+                await asyncio.gather(*in_flight, return_exceptions=True)
+            in_flight.clear()
 
-                if outcome is Outcome.SUCCESS:
-                    if not success_event.is_set():
-                        winner["data"] = data
-                        winner["code"] = code
-                        winner["message"] = msg
-                        success_event.set()
-                    return
+        try:
+            while winner is None and not self.stop_event.is_set():
+                fill()
+                if not in_flight:
+                    break
 
-                if outcome is Outcome.SOLD_OUT:
-                    self.console.print(
-                        f"[yellow]已约满/达上限[/yellow] ID:{task.reserve_id} -> {msg}"
-                    )
-                    winner.setdefault("code", code)
-                    winner.setdefault("message", msg)
-                    success_event.set()
-                    return
+                done, _pending = await asyncio.wait(
+                    in_flight | {stop_waiter},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
 
-                if outcome is Outcome.TERMINAL_GLOBAL:
-                    self.console.print(f"[red]全局错误 {code}: {msg},停止所有任务[/red]")
-                    self.stop_event.set()
-                    winner.setdefault("code", code)
-                    winner.setdefault("message", msg)
-                    return
+                if stop_waiter in done:
+                    break
 
-                if outcome is Outcome.TERMINAL:
-                    self.console.print(f"[red]不可重试 {code}: {msg}[/red]")
-                    winner.setdefault("code", code)
-                    winner.setdefault("message", msg)
-                    success_event.set()
-                    return
+                # 处理本轮 done 的请求(可能有多个同时回来)
+                slow_backoff_triggered = False
+                for finished in done:
+                    if finished is stop_waiter:
+                        continue
+                    in_flight.discard(finished)
+                    try:
+                        result = finished.result()
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception as exc:
+                        self.console.print(f"[yellow][{task.reserve_id}] 请求异常: {exc}[/yellow]")
+                        continue
 
-                if outcome is Outcome.TOO_EARLY:
-                    await asyncio.sleep(self.config.too_early_interval)
-                    continue
+                    o = result.outcome
+                    if o is Outcome.SUCCESS:
+                        winner = result
+                        break
 
-                if outcome is Outcome.RETRY_SLOW:
-                    self.console.print(
-                        f"[yellow]风控/限频 {code},退避 {risk_backoff:.1f}s[/yellow] ID:{task.reserve_id}"
-                    )
+                    if o is Outcome.SOLD_OUT:
+                        self.console.print(
+                            f"[yellow]已约满/达上限[/yellow] ID:{task.reserve_id} -> {result.message}"
+                        )
+                        winner = result
+                        break
+
+                    if o is Outcome.TERMINAL_GLOBAL:
+                        self.console.print(
+                            f"[red]全局错误 {result.code}: {result.message},停止所有任务[/red]"
+                        )
+                        self.stop_event.set()
+                        winner = result
+                        break
+
+                    if o is Outcome.TERMINAL:
+                        self.console.print(f"[red]不可重试 {result.code}: {result.message}[/red]")
+                        winner = result
+                        break
+
+                    if o is Outcome.RETRY_SLOW:
+                        # 风控/限频:放弃当前所有 in-flight,等退避
+                        self.console.print(
+                            f"[yellow]风控/限频 {result.code},退避 {risk_backoff:.1f}s[/yellow] "
+                            f"ID:{task.reserve_id}"
+                        )
+                        slow_backoff_triggered = True
+                        break  # 跳出 done 循环,统一 drain + sleep
+
+                    # TOO_EARLY / RETRY_FAST / UNKNOWN:继续下一轮 fill
+                    if o is Outcome.UNKNOWN:
+                        self.console.print(
+                            f"[yellow]未识别业务码 {result.code}: {result.message}[/yellow]"
+                        )
+
+                if winner is not None:
+                    break
+
+                if slow_backoff_triggered:
+                    await drain()
                     await asyncio.sleep(risk_backoff)
                     risk_backoff = min(risk_backoff * 2, self.config.risk_backoff_max)
-                    continue
+        finally:
+            await drain()
+            stop_waiter.cancel()
+            try:
+                await stop_waiter
+            except (asyncio.CancelledError, Exception):
+                pass
 
-                if outcome is Outcome.RETRY_FAST:
-                    await asyncio.sleep(self.config.retry_interval)
-                    continue
-
-                self.console.print(f"[yellow]未识别业务码 {code}: {msg}[/yellow]")
-                await asyncio.sleep(self.config.retry_interval)
-
-        workers = [asyncio.create_task(worker(i), name=f"reserve-{task.reserve_id}-w{i}") for i in range(n)]
-        wait_stop = asyncio.create_task(self.stop_event.wait())
-        wait_succ = asyncio.create_task(success_event.wait())
-        await asyncio.wait({wait_stop, wait_succ}, return_when=asyncio.FIRST_COMPLETED)
-        for w in workers:
-            w.cancel()
-        await asyncio.gather(*workers, return_exceptions=True)
-        wait_stop.cancel()
-        wait_succ.cancel()
-
-        if "data" in winner and winner.get("code") == 0:
-            reserve_no = str((winner["data"] or {}).get("reserve_no", "未知"))
+        if winner is not None and winner.outcome is Outcome.SUCCESS:
+            reserve_no = str((winner.data or {}).get("reserve_no", "未知"))
             uname = self.nav_user.get("uname") or "未知"
             uid = self.nav_user.get("mid") or "?"
             self.console.print(
                 f"[bold green]{uname}-{uid} 预约成功 编号:{reserve_no} ID:{task.reserve_id}[/bold green]"
             )
             return TaskResult(task, True, reserve_no, 0, "成功")
-        return TaskResult(
-            task,
-            False,
-            None,
-            int(winner.get("code", -1)),
-            str(winner.get("message", "已结束")),
-        )
 
-    def _classify_response(self, resp: Dict[str, Any]) -> tuple[Outcome, int, str, Optional[Dict[str, Any]]]:
+        if winner is None:
+            return TaskResult(task, False, None, -1, "已结束")
+        return TaskResult(task, False, None, winner.code, winner.message)
+
+    def _classify_response(self, resp: Dict[str, Any]) -> AttemptResult:
         status = int(resp.get("status_code") or 0)
         data = resp.get("json")
         if status != 200 or data is None:
             text = (resp.get("text") or "")[:200]
             code = HTTP_RETRY if status != 200 else JSON_RETRY
-            return classify(code), code, f"HTTP {status}: {text}", None
+            return AttemptResult(classify(code), code, f"HTTP {status}: {text}", None)
         try:
             code = int(data.get("code", 999999))
         except Exception:
             code = 999999
         msg = str(data.get("message") or "")
-        return classify(code), code, msg, data.get("data")
+        return AttemptResult(classify(code), code, msg, data.get("data"))

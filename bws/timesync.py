@@ -1,14 +1,20 @@
-"""NTP 校时:多 host fallback、异步预校时、busy-wait 抢占。"""
+"""NTP 校时:多 host fallback、异步预校时、自适应 busy-wait 抢占。"""
 from __future__ import annotations
 
 import asyncio
 import socket
 import struct
 import time
-from typing import Iterable, List, Optional, Tuple
+from collections import deque
+from typing import Deque, Iterable, List, Optional, Tuple
 
 NTP_PORT = 123
 NTP_DELTA = 2_208_988_800  # 1900-01-01 → 1970-01-01
+
+# busy-wait 阈值的安全区间。Windows 上 asyncio.sleep 的实际唤醒延迟通常 1-15ms。
+BUSY_WAIT_MIN = 0.001   # 不能小于这个,否则 busy-wait 完全没意义
+BUSY_WAIT_MAX = 0.030   # 也不能太大,白白烧 CPU
+BUSY_WAIT_DEFAULT = 0.010
 
 
 def _query_ntp_sync(host: str, timeout: float) -> Tuple[float, float]:
@@ -29,6 +35,35 @@ def _query_ntp_sync(host: str, timeout: float) -> Tuple[float, float]:
     return offset, rtt
 
 
+class SleepCalibrator:
+    """测量 asyncio.sleep 的实际唤醒延迟,给出 busy-wait 阈值建议。
+
+    每次调用 measure(requested, actual) 记一个样本;threshold() 返回基于
+    最近 N 次样本 p95 的 busy-wait 阈值,clip 到 [BUSY_WAIT_MIN, BUSY_WAIT_MAX]。
+    """
+
+    def __init__(self, window: int = 16) -> None:
+        self._overshoots: Deque[float] = deque(maxlen=window)
+
+    def measure(self, requested: float, actual: float) -> None:
+        overshoot = max(0.0, actual - requested)
+        self._overshoots.append(overshoot)
+
+    @property
+    def samples(self) -> int:
+        return len(self._overshoots)
+
+    def threshold(self) -> float:
+        if not self._overshoots:
+            return BUSY_WAIT_DEFAULT
+        sorted_vals = sorted(self._overshoots)
+        # p95
+        idx = max(0, int(len(sorted_vals) * 0.95) - 1)
+        p95 = sorted_vals[idx]
+        # 留 1.5x safety margin,clip 到合理区间
+        return max(BUSY_WAIT_MIN, min(BUSY_WAIT_MAX, p95 * 1.5))
+
+
 class TimeSync:
     """维护本地时间与真实时间的偏移。多 host 任一成功即采用。"""
 
@@ -38,6 +73,7 @@ class TimeSync:
         self._offset = 0.0
         self._last_host: Optional[str] = None
         self._lock = asyncio.Lock()
+        self.calibrator = SleepCalibrator()
 
     @property
     def offset(self) -> float:
@@ -94,14 +130,32 @@ class TimeSync:
             on_done(start_time, ok, detail)
 
 
-async def wait_until(target_ts: float, time_sync: TimeSync, *, busy_wait_threshold: float = 0.01) -> None:
-    """等到 time_sync.now() >= target_ts。最后 busy_wait_threshold 秒切换到忙等以抢占。"""
+async def calibrated_sleep(seconds: float, calibrator: SleepCalibrator) -> None:
+    """asyncio.sleep 的薄封装,顺便测一下实际唤醒延迟喂给 calibrator。"""
+    t0 = time.perf_counter()
+    await asyncio.sleep(seconds)
+    actual = time.perf_counter() - t0
+    calibrator.measure(seconds, actual)
+
+
+async def wait_until(
+    target_ts: float,
+    time_sync: TimeSync,
+    *,
+    busy_wait_threshold: Optional[float] = None,
+) -> None:
+    """等到 time_sync.now() >= target_ts。
+
+    最后 busy_wait_threshold 秒切换到忙等以抢占。若 threshold=None,
+    使用 time_sync.calibrator 给出的自适应值。
+    """
     while True:
         remaining = target_ts - time_sync.now()
-        if remaining <= busy_wait_threshold:
+        threshold = busy_wait_threshold if busy_wait_threshold is not None else time_sync.calibrator.threshold()
+        if remaining <= threshold:
             break
         sleep_time = min(0.2, max(0.01, remaining / 20))
-        await asyncio.sleep(sleep_time)
+        await calibrated_sleep(sleep_time, time_sync.calibrator)
     # busy-wait 段
     while time_sync.now() < target_ts:
         pass

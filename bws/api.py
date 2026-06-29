@@ -65,15 +65,28 @@ class ReserveClient:
             )
         return data.get("data") or {}
 
-    async def post_reserve(self, reserve_id: int, ticket_no: str, csrf: str) -> Dict[str, Any]:
-        """提交预约。调用者负责处理 code。"""
+    async def post_reserve(
+        self,
+        reserve_id: int,
+        ticket_no: str,
+        csrf: str,
+        *,
+        timeout: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """提交预约。调用者负责处理 code。
+
+        timeout: 单次请求超时(秒),默认走 client 的全局 timeout。
+        """
         payload = {
             "inter_reserve_id": reserve_id,
             "ticket_no": ticket_no,
             "csrf": csrf,
             "year": self.config.year,
         }
-        resp = await self._client.post(self.config.endpoints.reserve_do, data=payload)
+        kwargs: Dict[str, Any] = {"data": payload}
+        if timeout is not None:
+            kwargs["timeout"] = httpx.Timeout(timeout)
+        resp = await self._client.post(self.config.endpoints.reserve_do, **kwargs)
         # 不 raise_for_status,把 4xx/5xx 也交给上层根据 code 处理
         return {
             "status_code": resp.status_code,

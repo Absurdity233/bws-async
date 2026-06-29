@@ -36,6 +36,9 @@ class Config:
     ntp_timeout: float
     pre_sync_seconds: int
     request_timeout: float
+    per_request_timeout: float
+    warmup_seconds: int
+    warmup_pings: int
     concurrency_per_task: int
     retry_interval: float
     too_early_interval: float
@@ -56,6 +59,9 @@ class Config:
             ntp_timeout=float(data["ntp_timeout"]),
             pre_sync_seconds=int(data["pre_sync_seconds"]),
             request_timeout=float(data["request_timeout"]),
+            per_request_timeout=float(data.get("per_request_timeout", 0.8)),
+            warmup_seconds=int(data.get("warmup_seconds", 30)),
+            warmup_pings=int(data.get("warmup_pings", 2)),
             concurrency_per_task=int(data["concurrency_per_task"]),
             retry_interval=float(data["retry_interval"]),
             too_early_interval=float(data["too_early_interval"]),

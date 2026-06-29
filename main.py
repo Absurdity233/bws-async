@@ -18,13 +18,12 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.prompt import Confirm
 
-from bws.api import BiliAPI
+from bws.api import ReserveClient
 from bws.auth import interactive_login
 from bws.config import Config
-from bws.errors import BWSError
 from bws.reserve import (
     ReserveRunner,
-    SelectedTask,
+    ReserveTask,
     build_date_options,
     effective_start_time,
     fetch_full_reserve_info,
@@ -73,7 +72,7 @@ async def amain() -> int:
             console.print("[red]Cookie 缺少 bili_jct[/red]")
             return False
         try:
-            async with BiliAPI(config, cookie) as api:
+            async with ReserveClient(config, cookie) as api:
                 user = await api.get_nav()
                 print_user_info(console, user)
                 return True
@@ -88,7 +87,7 @@ async def amain() -> int:
         return 130
 
     csrf = extract_csrf(cookie)
-    api = BiliAPI(config, cookie)
+    api = ReserveClient(config, cookie)
     try:
         nav_user = await api.get_nav()
     except Exception as exc:
@@ -135,8 +134,8 @@ async def amain() -> int:
         await api.aclose()
         return 1
 
-    tasks: List[SelectedTask] = [
-        SelectedTask(
+    tasks: List[ReserveTask] = [
+        ReserveTask(
             reserve_id=int(item["reserve_id"]),
             title=str(item.get("act_title") or item["reserve_id"]),
             ticket_no=selected_date.ticket_no,

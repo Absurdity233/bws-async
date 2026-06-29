@@ -1,4 +1,4 @@
-"""B 站 API 客户端,基于 httpx.AsyncClient,所有 task 共享一个 client (复用连接池)。"""
+"""预约相关接口客户端。基于 httpx.AsyncClient,所有任务共享同一个 client(复用连接池)。"""
 from __future__ import annotations
 
 from typing import Any, Dict, Optional
@@ -7,10 +7,10 @@ import httpx
 
 from .config import Config
 from .errors import APIError
-from .utils import build_headers, build_passport_headers
+from .utils import build_headers
 
 
-class BiliAPI:
+class ReserveClient:
     """封装预约相关接口。每个实例对应一个登录态。"""
 
     def __init__(self, config: Config, cookie: str) -> None:
@@ -29,7 +29,7 @@ class BiliAPI:
     async def aclose(self) -> None:
         await self._client.aclose()
 
-    async def __aenter__(self) -> "BiliAPI":
+    async def __aenter__(self) -> "ReserveClient":
         return self
 
     async def __aexit__(self, *exc) -> None:
@@ -87,11 +87,3 @@ def _safe_json(resp: httpx.Response) -> Optional[Dict[str, Any]]:
         return resp.json()
     except Exception:
         return None
-
-
-async def passport_get(url: str, *, params: Optional[Dict[str, Any]] = None, timeout: float = 5.0) -> Dict[str, Any]:
-    """独立的 passport 接口(扫码登录用),不需要业务 cookie。"""
-    async with httpx.AsyncClient(timeout=timeout, headers=build_passport_headers()) as client:
-        resp = await client.get(url, params=params)
-        resp.raise_for_status()
-        return resp.json()

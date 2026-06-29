@@ -1,6 +1,6 @@
 """抢票核心。
 
-每个 SelectedTask 派出 N 个协程在 T-0 同时并发 POST,任一成功即取消其余;
+每个 ReserveTask 派出 N 个协程在 T-0 同时并发 POST,任一成功即取消其余;
 风控 -412/-509 指数退避(per task);-101 触发全局停止 Event。
 """
 from __future__ import annotations
@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional, Sequence
 import httpx
 from rich.console import Console
 
-from .api import BiliAPI
+from .api import ReserveClient
 from .config import Config
 from .errors import (
     APIError,
@@ -41,7 +41,7 @@ class DateOption:
 
 
 @dataclass(frozen=True)
-class SelectedTask:
+class ReserveTask:
     reserve_id: int
     title: str
     ticket_no: str
@@ -52,7 +52,7 @@ class SelectedTask:
 
 @dataclass
 class TaskResult:
-    task: SelectedTask
+    task: ReserveTask
     success: bool
     reserve_no: Optional[str]
     final_code: int
@@ -117,7 +117,7 @@ def aggregate_reserve_info(
     return result
 
 
-async def fetch_full_reserve_info(api: BiliAPI, csrf: str) -> Dict[str, Any]:
+async def fetch_full_reserve_info(api: ReserveClient, csrf: str) -> Dict[str, Any]:
     base = await api.get_reserve_info(csrf, -1)
     typed: Dict[str, Dict[str, Any]] = {}
     for rtype in api.config.reserve_types:
@@ -174,11 +174,11 @@ def effective_start_time(item: Dict[str, Any], is_vip_ticket: bool) -> int:
 # ---------- 抢票执行 ----------
 
 class ReserveRunner:
-    """编排所有 SelectedTask 的并发抢票。"""
+    """编排所有 ReserveTask 的并发抢票。"""
 
     def __init__(
         self,
-        api: BiliAPI,
+        api: ReserveClient,
         csrf: str,
         config: Config,
         time_sync: TimeSync,
@@ -193,24 +193,23 @@ class ReserveRunner:
         self.nav_user = nav_user
         self.stop_event = asyncio.Event()  # 全局停止(-101 等触发)
 
-    async def run(self, tasks: Sequence[SelectedTask]) -> List[TaskResult]:
+    async def run(self, tasks: Sequence[ReserveTask]) -> List[TaskResult]:
         runners = [self._run_task(t) for t in tasks]
         return await asyncio.gather(*runners, return_exceptions=False)
 
-    async def _run_task(self, task: SelectedTask) -> TaskResult:
+    async def _run_task(self, task: ReserveTask) -> TaskResult:
         self.console.print(
             f"[cyan]任务启动[/cyan] ID:{task.reserve_id} 日期:{task.date} "
             f"开始:{local_time_str(task.start_time)} 标题:{task.title}"
         )
 
-        # 等到开抢时刻
         await self._wait_with_logs(task)
         if self.stop_event.is_set():
             return TaskResult(task, False, None, -1, "全局停止")
 
         return await self._race(task)
 
-    async def _wait_with_logs(self, task: SelectedTask) -> None:
+    async def _wait_with_logs(self, task: ReserveTask) -> None:
         """等待开抢,定期打印剩余时间。最后 1 秒交给 wait_until 的 busy-wait。"""
         import time
         next_print = 0.0
@@ -226,10 +225,9 @@ class ReserveRunner:
                 )
                 next_print = time.monotonic() + 30
             await asyncio.sleep(min(0.5, max(0.05, remaining / 20)))
-        # 最后 1 秒精确等待
         await wait_until(float(task.start_time), self.time_sync)
 
-    async def _race(self, task: SelectedTask) -> TaskResult:
+    async def _race(self, task: ReserveTask) -> TaskResult:
         """T-0 时同 task 派 N 个协程并发提交,任一成功即结束。"""
         n = max(1, self.config.concurrency_per_task)
         success_event = asyncio.Event()
@@ -246,7 +244,7 @@ class ReserveRunner:
                     await asyncio.sleep(self.config.retry_interval)
                     continue
 
-                outcome, code, msg, data = self._interpret(resp)
+                outcome, code, msg, data = self._classify_response(resp)
 
                 if outcome is Outcome.SUCCESS:
                     if not success_event.is_set():
@@ -262,7 +260,7 @@ class ReserveRunner:
                     )
                     winner.setdefault("code", code)
                     winner.setdefault("message", msg)
-                    success_event.set()  # 用 success_event 当作"该 task 结束"信号
+                    success_event.set()
                     return
 
                 if outcome is Outcome.TERMINAL_GLOBAL:
@@ -295,12 +293,10 @@ class ReserveRunner:
                     await asyncio.sleep(self.config.retry_interval)
                     continue
 
-                # UNKNOWN
                 self.console.print(f"[yellow]未识别业务码 {code}: {msg}[/yellow]")
                 await asyncio.sleep(self.config.retry_interval)
 
         workers = [asyncio.create_task(worker(i), name=f"reserve-{task.reserve_id}-w{i}") for i in range(n)]
-        # 等待 success_event 或 stop_event
         wait_stop = asyncio.create_task(self.stop_event.wait())
         wait_succ = asyncio.create_task(success_event.wait())
         await asyncio.wait({wait_stop, wait_succ}, return_when=asyncio.FIRST_COMPLETED)
@@ -326,7 +322,7 @@ class ReserveRunner:
             str(winner.get("message", "已结束")),
         )
 
-    def _interpret(self, resp: Dict[str, Any]) -> tuple[Outcome, int, str, Optional[Dict[str, Any]]]:
+    def _classify_response(self, resp: Dict[str, Any]) -> tuple[Outcome, int, str, Optional[Dict[str, Any]]]:
         status = int(resp.get("status_code") or 0)
         data = resp.get("json")
         if status != 200 or data is None:

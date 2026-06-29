@@ -9,7 +9,7 @@ from rich.console import Console
 from rich.prompt import IntPrompt, Prompt
 from rich.table import Table
 
-from .reserve import DateOption, SelectedTask, effective_start_time
+from .reserve import DateOption, ReserveTask, effective_start_time
 from .utils import local_time_str, mask_ticket
 
 
@@ -144,7 +144,7 @@ def select_items(
         console.print("[yellow]至少选择一项[/yellow]")
 
 
-def print_task_summary(console: Console, tasks: Sequence[SelectedTask]) -> None:
+def print_task_summary(console: Console, tasks: Sequence[ReserveTask]) -> None:
     table = Table(title="待启动任务", box=box.ROUNDED)
     table.add_column("ID", justify="right")
     table.add_column("日期")

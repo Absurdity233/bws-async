@@ -3,7 +3,7 @@
 支持三种方式:
 - 扫码登录(异步轮询)
 - 直接粘贴 cookie 文本
-- 从当前目录的 biliticker JSON 文件加载
+- 从当前目录的 cookie JSON 文件加载
 """
 from __future__ import annotations
 
@@ -41,13 +41,13 @@ def save_cookie_cache(cookie: str, path: Path = COOKIE_CACHE_PATH) -> None:
 
 
 def load_cookie_from_json(path: Path) -> str:
-    """从 biliticker / 自身缓存格式的 JSON 中提取 cookie。
+    """从 JSON 文件提取 cookie。
 
+    支持 `{"_default": {"<id>": {"key":"cookie","value":[{"name":..,"value":..},...]}}}` 这种格式。
     只看 `_default` 顶层路径,避免误命中其它 JSON 结构。
     """
     with path.open("r", encoding="utf-8") as f:
         data = json.load(f)
-    # biliticker 格式: {"_default": {"<id>": {"key":"cookie","value":[...]}}}
     if isinstance(data, dict):
         default = data.get("_default")
         if isinstance(default, dict):
@@ -57,7 +57,8 @@ def load_cookie_from_json(path: Path) -> str:
     return ""
 
 
-def list_biliticker_files() -> List[Path]:
+def list_cookie_json_files() -> List[Path]:
+    """扫描当前目录内可用作 cookie 源的 JSON 文件(排除缓存文件本身)。"""
     candidates: List[Path] = []
     for name in glob.glob("*.json"):
         path = Path(name)
@@ -212,7 +213,7 @@ async def interactive_login(config: Config, console: Console, validator) -> str:
             elif choice == "2":
                 cookie = Prompt.ask("粘贴 Cookie (输入不回显)", password=True).strip()
             else:
-                files = list_biliticker_files()
+                files = list_cookie_json_files()
                 if not files:
                     raise LoginError("当前目录没有可用的 JSON cookie 文件")
                 file_table = Table(title="选择 Cookie 文件")

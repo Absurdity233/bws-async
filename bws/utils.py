@@ -52,7 +52,7 @@ def local_time_str(ts: float | int | None) -> str:
 
 
 def cookie_items_to_text(items) -> str:
-    """biliticker JSON 的 items 列表转 cookie 字符串。"""
+    """`[{"name": ..., "value": ...}, ...]` 形式的 cookie 项转字符串。"""
     if isinstance(items, str):
         return items.strip()
     if not isinstance(items, list):

@@ -259,6 +259,46 @@ class ReserveRunner:
 
         return await self._race(task)
 
+    async def _sleep_or_stop(self, seconds: float) -> bool:
+        """等待指定时长或全局停止；返回是否因停止而提前结束。"""
+        if self.stop_event.is_set():
+            return True
+        if seconds <= 0:
+            return False
+        try:
+            await asyncio.wait_for(self.stop_event.wait(), timeout=seconds)
+        except asyncio.TimeoutError:
+            return False
+        return True
+
+    async def _wait_until_or_stop(self, target_ts: float) -> bool:
+        """等待目标时刻或全局停止；返回是否成功等到目标时刻。"""
+        if self.stop_event.is_set():
+            return False
+        target_waiter = asyncio.create_task(
+            wait_until(target_ts, self.time_sync),
+            name="start-time-waiter",
+        )
+        stop_waiter = asyncio.create_task(self.stop_event.wait(), name="start-stop-waiter")
+        try:
+            done, pending = await asyncio.wait(
+                {target_waiter, stop_waiter},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for waiter in pending:
+                waiter.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            if target_waiter in done:
+                await target_waiter
+                return not self.stop_event.is_set()
+            return False
+        finally:
+            for waiter in (target_waiter, stop_waiter):
+                if not waiter.done():
+                    waiter.cancel()
+            await asyncio.gather(target_waiter, stop_waiter, return_exceptions=True)
+
     async def _wait_with_logs(self, task: ReserveTask) -> None:
         """等待开抢,定期打印剩余时间。最后 1 秒交给 wait_until 的 busy-wait。"""
         next_print = 0.0
@@ -273,8 +313,11 @@ class ReserveRunner:
                     f"busy_wait阈值={self.time_sync.calibrator.threshold()*1000:.1f}ms"
                 )
                 next_print = _time.monotonic() + 30
-            await asyncio.sleep(min(0.5, max(0.05, remaining / 20)))
-        await wait_until(float(task.start_time), self.time_sync)
+            if await self._sleep_or_stop(min(0.5, max(0.05, remaining / 20))):
+                return
+        if self.stop_event.is_set():
+            return
+        await self._wait_until_or_stop(float(task.start_time))
 
     async def _attempt_once(self, task: ReserveTask) -> AttemptResult:
         """发一次 POST,转成 AttemptResult。"""
@@ -335,11 +378,8 @@ class ReserveRunner:
                     return_when=asyncio.FIRST_COMPLETED,
                 )
 
-                if stop_waiter in done:
-                    break
-
-                # 处理本轮 done 的请求(可能有多个同时回来)
-                slow_backoff_triggered = False
+                # 先收集本轮全部响应，再按业务优先级统一处理。
+                completed_results: List[AttemptResult] = []
                 for finished in done:
                     if finished is stop_waiter:
                         continue
@@ -351,54 +391,83 @@ class ReserveRunner:
                     except Exception as exc:
                         self.console.print(f"[yellow][{task.reserve_id}] 请求异常: {exc}[/yellow]")
                         continue
+                    completed_results.append(result)
 
-                    o = result.outcome
-                    if o is Outcome.SUCCESS:
-                        winner = result
+                success = next(
+                    (result for result in completed_results if result.outcome is Outcome.SUCCESS),
+                    None,
+                )
+                if success is not None:
+                    winner = success
+                    break
+
+                terminal_global = next(
+                    (result for result in completed_results if result.outcome is Outcome.TERMINAL_GLOBAL),
+                    None,
+                )
+                if terminal_global is not None:
+                    self.console.print(
+                        f"[red]全局错误 {terminal_global.code}: "
+                        f"{terminal_global.message},停止所有任务[/red]"
+                    )
+                    self.stop_event.set()
+                    winner = terminal_global
+                    break
+
+                sold_out = next(
+                    (result for result in completed_results if result.outcome is Outcome.SOLD_OUT),
+                    None,
+                )
+                if sold_out is not None:
+                    self.console.print(
+                        f"[yellow]已约满/达上限[/yellow] ID:{task.reserve_id} -> {sold_out.message}"
+                    )
+                    winner = sold_out
+                    break
+
+                terminal = next(
+                    (result for result in completed_results if result.outcome is Outcome.TERMINAL),
+                    None,
+                )
+                if terminal is not None:
+                    self.console.print(f"[red]不可重试 {terminal.code}: {terminal.message}[/red]")
+                    winner = terminal
+                    break
+
+                if stop_waiter in done:
+                    break
+
+                slow_retry = next(
+                    (result for result in completed_results if result.outcome is Outcome.RETRY_SLOW),
+                    None,
+                )
+                if slow_retry is not None:
+                    self.console.print(
+                        f"[yellow]风控/限频 {slow_retry.code},退避 {risk_backoff:.1f}s[/yellow] "
+                        f"ID:{task.reserve_id}"
+                    )
+                    await drain()
+                    if await self._sleep_or_stop(risk_backoff):
                         break
+                    risk_backoff = min(risk_backoff * 2, self.config.risk_backoff_max)
+                    continue
 
-                    if o is Outcome.SOLD_OUT:
-                        self.console.print(
-                            f"[yellow]已约满/达上限[/yellow] ID:{task.reserve_id} -> {result.message}"
-                        )
-                        winner = result
-                        break
+                retry_delays: List[float] = []
+                if any(result.outcome is Outcome.TOO_EARLY for result in completed_results):
+                    retry_delays.append(self.config.too_early_interval)
+                if any(result.outcome is Outcome.RETRY_FAST for result in completed_results):
+                    retry_delays.append(self.config.retry_interval)
 
-                    if o is Outcome.TERMINAL_GLOBAL:
-                        self.console.print(
-                            f"[red]全局错误 {result.code}: {result.message},停止所有任务[/red]"
-                        )
-                        self.stop_event.set()
-                        winner = result
-                        break
-
-                    if o is Outcome.TERMINAL:
-                        self.console.print(f"[red]不可重试 {result.code}: {result.message}[/red]")
-                        winner = result
-                        break
-
-                    if o is Outcome.RETRY_SLOW:
-                        # 风控/限频:放弃当前所有 in-flight,等退避
-                        self.console.print(
-                            f"[yellow]风控/限频 {result.code},退避 {risk_backoff:.1f}s[/yellow] "
-                            f"ID:{task.reserve_id}"
-                        )
-                        slow_backoff_triggered = True
-                        break  # 跳出 done 循环,统一 drain + sleep
-
-                    # TOO_EARLY / RETRY_FAST / UNKNOWN:继续下一轮 fill
-                    if o is Outcome.UNKNOWN:
+                for result in completed_results:
+                    if result.outcome is Outcome.UNKNOWN:
                         self.console.print(
                             f"[yellow]未识别业务码 {result.code}: {result.message}[/yellow]"
                         )
 
-                if winner is not None:
-                    break
-
-                if slow_backoff_triggered:
+                if retry_delays:
                     await drain()
-                    await asyncio.sleep(risk_backoff)
-                    risk_backoff = min(risk_backoff * 2, self.config.risk_backoff_max)
+                    if await self._sleep_or_stop(max(retry_delays)):
+                        break
         finally:
             await drain()
             stop_waiter.cancel()
